@@ -28,9 +28,9 @@
                 "type": "daily"
             },
             "params": {
-                "url": "http://1c-web/space_territories/user",
+                "url": "",
                 "username": "operator_mt",
-                "password": "111",
+                "password": "",
                 "folder_path": "O:\\КМСС\\Донесение_по_обр_КМСС",
                 "headless": false
             }
