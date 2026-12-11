@@ -1,0 +1,80 @@
+{
+    "scripts": [
+        {
+            "name": "Отправка отчета КМСС",
+            "description": "Отправка донесения по обработке КМСС по почте",
+            "module": "KMSS_message",
+            "function": "run_with_args",
+            "icon": "📧",
+            "remote": true,
+            "trigger_folder": "O:\\Program_files\\KMSS_trigger",
+            "schedule": {
+                "type": "daily"
+            },
+            "params": {
+                "folder_path": "M:\\КМСС\\Донесение_по_обр_КМСС",
+                "to_email": "meteor@ntsomz.ru",
+                "debug_mode": false
+            }
+        },
+        {
+            "name": "Заполнение территории КМСС",
+            "description": "Внесение данных о площади съемки КМСС на сайт",
+            "module": "KMSS_data_login",
+            "function": "run_with_args",
+            "icon": "🌍",
+            "remote": false,
+            "schedule": {
+                "type": "daily"
+            },
+            "params": {
+                "url": "http://1c-web/space_territories/user",
+                "username": "operator_mt",
+                "password": "111",
+                "folder_path": "O:\\КМСС\\Донесение_по_обр_КМСС",
+                "headless": false
+            }
+        },
+        {
+            "name": "Донесение КМСС",
+            "description": "Автоматическое формирование донесения КМСС",
+            "module": "auto_report_kmss",
+            "function": "run_with_args",
+            "icon": "📊",
+            "remote": false,
+            "schedule": {
+                "type": "daily"
+            },
+            "params": {
+                "pdf_source_dir": "Z:\\2604\\PDF_for_KMSS_task",
+                "docx_target_dir": "O:\\КМСС\\Донесение_по_обр_КМСС"
+            }
+        }
+    ]
+}
+
+
+
+
+
+
+{
+    "name": "Отчет для валидаторов",
+    "description": "Понедельничный отчет",
+    "module": "ponedelnik",
+    "function": "run_with_args",
+    "icon": "📊",
+    "remote": false,
+    "schedule": {"type": "weekly", "days": [0]},
+    "params": {
+        "output_mode": "auto",
+        "output_root": "\\\\obmen\\2671\\Отчеты отделов НЦ ОМЗ по контр. кач-ва\\2604",
+        "output_folder_manual": "G:\\KMSS_task\\logs",
+        "search_folders": [
+            "M:\\Kuznetsov\\Otchet_test\\Archive",
+            "G:\\KMSS_task\\scripts"
+        ],
+        "force_date": "2026-09-21",
+        "test_mode": true
+    }
+}
