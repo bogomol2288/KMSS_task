@@ -1,0 +1,659 @@
+# scripts/KMSS_weekly_report.py
+"""
+Автоматическое заполнение недельного отчёта по площадям КА «Метеор-М» №2-4.
+Запускается по пятницам. Заполняет строку КМСС в файле-заготовке.
+
+Если запускается не в пятницу — определяет последнюю прошедшую пятницу.
+Ведёт историю сделанных отчётов, предупреждает о дублировании и пропусках.
+
+Работает БЕЗ пересборки .exe: диалог подтверждения показывается через tkinter.
+"""
+import os
+import re
+import json
+from datetime import datetime, timedelta
+from pathlib import Path
+
+import pythoncom
+import win32com.client
+from docx import Document
+
+# ===== НАСТРОЙКИ ПО УМОЛЧАНИЮ =====
+REPORTS_FOLDER = r"M:\Kuznetsov\Otchet_test\Archive"
+TARGET_FOLDER = r"M:\КМСС\Митюрин_данные по Метеору №2-4"
+
+# Папка для истории (рядом со скриптом)
+SCRIPT_DIR = Path(__file__).parent
+HISTORY_DIR = SCRIPT_DIR / "history"
+HISTORY_FILE = HISTORY_DIR / "weekly_reports_history.json"
+
+
+# ==================================
+
+
+def format_number(value):
+    """Форматирует число с пробелами как разделителями тысяч.
+    Округление — отбрасывание дробной части."""
+    int_value = int(value)
+    return f"{int_value:,}".replace(",", " ")
+
+
+def ask_yes_no_dialog(message):
+    """Показывает диалог Да/Нет через tkinter в отдельном потоке.
+    Используется как fallback, если confirm_func не передан из приложения.
+    Это позволяет работать БЕЗ пересборки .exe."""
+    import tkinter as tk
+    from tkinter import messagebox
+    import threading
+
+    result = [False]
+
+    def show():
+        try:
+            root = tk.Tk()
+            root.withdraw()
+            root.attributes('-topmost', True)
+            result[0] = messagebox.askyesno("⚠️ Подтверждение", message)
+            root.destroy()
+        except Exception:
+            result[0] = False
+
+    t = threading.Thread(target=show)
+    t.start()
+    t.join(timeout=120)
+    return result[0]
+
+
+def bring_word_to_front(word_app, filename_hint=None, max_attempts=5):
+    """
+    Выводит окно Word на передний план.
+    Использует только COM — без win32gui.
+    """
+    import time
+
+    for attempt in range(max_attempts):
+        time.sleep(0.3)
+        try:
+            word_app.Activate()
+            return True
+        except Exception:
+            continue
+
+    return False
+
+
+def get_report_period(today):
+    """
+    Определяет период отчёта по дате запуска.
+    Находит последнюю пятницу (включая сегодня), от неё считает период:
+    пт (за неделю до) → чт (перед пятницей).
+
+    Возвращает (start_date, end_date, prev_date, friday).
+    """
+    days_back = (today.weekday() - 4) % 7  # 4 = пятница
+    friday = today - timedelta(days=days_back)
+
+    end_date = friday - timedelta(days=1)  # четверг
+    start_date = end_date - timedelta(days=6)  # пятница (за неделю)
+    prev_date = start_date - timedelta(days=1)  # четверг до начала
+
+    return start_date, end_date, prev_date, friday
+
+
+# ===== ИСТОРИЯ ОТЧЁТОВ =====
+
+def load_history():
+    """Загружает историю отчётов"""
+    if HISTORY_FILE.exists():
+        try:
+            with open(HISTORY_FILE, 'r', encoding='utf-8') as f:
+                return json.load(f)
+        except Exception:
+            return {"reports": []}
+    return {"reports": []}
+
+
+def save_history(history):
+    """Сохраняет историю отчётов"""
+    HISTORY_DIR.mkdir(parents=True, exist_ok=True)
+    with open(HISTORY_FILE, 'w', encoding='utf-8') as f:
+        json.dump(history, f, ensure_ascii=False, indent=4)
+
+
+def find_report_in_history(history, start_date, end_date):
+    """Ищет отчёт за указанный период в истории"""
+    start_str = start_date.strftime("%Y-%m-%d")
+    end_str = end_date.strftime("%Y-%m-%d")
+
+    for report in history.get("reports", []):
+        if report["period_start"] == start_str and report["period_end"] == end_str:
+            return report
+    return None
+
+
+def add_to_history(history, start_date, end_date, target_file):
+    """Добавляет отчёт в историю (обновляет существующую запись за тот же период)"""
+    start_str = start_date.strftime("%Y-%m-%d")
+    end_str = end_date.strftime("%Y-%m-%d")
+
+    # Проверяем, есть ли уже запись за этот период
+    for report in history.get("reports", []):
+        if report["period_start"] == start_str and report["period_end"] == end_str:
+            # Обновляем существующую запись
+            report["created"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            report["target_file"] = os.path.basename(target_file)
+            save_history(history)
+            return
+
+    # Добавляем новую
+    history["reports"].append({
+        "period_start": start_str,
+        "period_end": end_str,
+        "created": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "target_file": os.path.basename(target_file)
+    })
+    save_history(history)
+
+
+def show_history_and_check_gaps(history, log_func=print):
+    """Показывает историю отчётов и проверяет пропуски.
+    Возвращает количество пропущенных недель."""
+    reports = history.get("reports", [])
+    missed_total = 0
+
+    log_func("")
+    log_func("=" * 50)
+    log_func("ИСТОРИЯ ОТЧЁТОВ")
+    log_func("=" * 50)
+
+    if not reports:
+        log_func("   (история пуста — это первый отчёт)")
+        return 0
+
+    reports_sorted = sorted(reports, key=lambda r: r["period_start"])
+
+    for report in reports_sorted:
+        try:
+            start_dt = datetime.strptime(report["period_start"], "%Y-%m-%d")
+            end_dt = datetime.strptime(report["period_end"], "%Y-%m-%d")
+            start_fmt = start_dt.strftime("%d.%m.%Y")
+            end_fmt = end_dt.strftime("%d.%m.%Y")
+        except:
+            start_fmt = report["period_start"]
+            end_fmt = report["period_end"]
+
+        log_func(f"   ✅ {start_fmt} – {end_fmt}  (создан {report['created']})")
+
+    for i in range(1, len(reports_sorted)):
+        prev_end = datetime.strptime(reports_sorted[i - 1]["period_end"], "%Y-%m-%d")
+        curr_start = datetime.strptime(reports_sorted[i]["period_start"], "%Y-%m-%d")
+
+        gap_days = (curr_start - prev_end).days
+        if gap_days > 1:
+            missed_weeks = (gap_days - 1) // 7
+            missed_total += missed_weeks
+            log_func(f"   ⚠️ ПРОПУЩЕНО недель: {missed_weeks} "
+                     f"(между {reports_sorted[i - 1]['period_end']} "
+                     f"и {reports_sorted[i]['period_start']})")
+
+    return missed_total
+
+
+# ===== ПОИСК ФАЙЛОВ =====
+
+def find_daily_report(folder_path, target_date, log_func=print):
+    """Ищет файл Донесение_Метеор-М_КМСС_ДДММГГГГ.docx за нужную дату."""
+    date_str = target_date.strftime("%d%m%Y")
+    expected_name = f"Донесение_Метеор-М_КМСС_{date_str}.docx"
+
+    log_func(f"🔍 Ищу файл: {expected_name}")
+
+    if not os.path.exists(folder_path):
+        log_func(f"❌ Папка не существует: {folder_path}")
+        return None
+
+    for filename in os.listdir(folder_path):
+        full_path = os.path.join(folder_path, filename)
+
+        if not os.path.isfile(full_path):
+            continue
+        if filename.startswith('~$'):
+            continue
+        if not filename.lower().endswith('.docx'):
+            continue
+
+        if filename == expected_name:
+            log_func(f"✅ Найден: {filename}")
+            return full_path
+
+    log_func(f"❌ Файл за {date_str} не найден")
+    return None
+
+
+def extract_total_area(docx_path, log_func=print):
+    """Извлекает суммарную площадь за всё время из донесения.
+    Ищет в строке, где есть 'КМСС', берёт ПОСЛЕДНЮЮ ячейку с 'тыс. км²'.
+    Возвращает число в тыс. км²."""
+    try:
+        doc = Document(docx_path)
+
+        for table in doc.tables:
+            for row in table.rows:
+                row_text = ' '.join([c.text for c in row.cells])
+                if 'КМСС' not in row_text:
+                    continue
+
+                values = []
+                for cell in row.cells:
+                    text = cell.text.strip()
+                    match = re.search(r'([\d\s]+\.?\d*)\s*тыс\.\s*км', text, re.IGNORECASE)
+                    if match:
+                        number_str = match.group(1).replace(' ', '').replace(',', '.')
+                        try:
+                            number = float(number_str)
+                            values.append(number)
+                        except ValueError:
+                            continue
+
+                if values:
+                    result = values[-1]
+                    log_func(f"📊 Найдено в строке КМСС: {values} → {result} тыс. км²")
+                    return result
+
+        log_func("❌ Не найдена строка КМСС с площадью")
+        return None
+
+    except Exception as e:
+        log_func(f"❌ Ошибка чтения файла: {e}")
+        return None
+
+
+def find_target_doc(folder_path, start_date, end_date, log_func=print):
+    """Ищет файл-заготовку Данные_Метеор№2-4_ДДММ-ДДММГГГГ.doc/.docx"""
+    start_str = start_date.strftime("%d%m")
+    end_str = end_date.strftime("%d%m%Y")
+    expected_name = f"Данные_Метеор№2-4_{start_str}-{end_str}"
+
+    log_func(f"🔍 Ищу заготовку: {expected_name}.*")
+
+    if not os.path.exists(folder_path):
+        log_func(f"❌ Папка не существует: {folder_path}")
+        return None
+
+    for filename in os.listdir(folder_path):
+        full_path = os.path.join(folder_path, filename)
+
+        if not os.path.isfile(full_path):
+            continue
+        if filename.startswith('~$'):
+            continue
+        if not filename.lower().endswith(('.doc', '.docx')):
+            continue
+
+        if expected_name in filename:
+            log_func(f"✅ Найдена заготовка: {filename}")
+            return full_path
+
+    log_func(f"❌ Заготовка за период {start_str}-{end_str} не найдена")
+    return None
+
+
+# ===== ЗАПИСЬ В WORD =====
+
+def write_to_doc(doc_path, values, log_func=print):
+    """
+    Записывает значения в файл-заготовку через Word COM.
+    Файл ОСТАЁТСЯ ОТКРЫТЫМ для дальнейшего ручного ввода.
+
+    ВАЖНО: CoInitialize() вызывается в начале и CoUninitialize() в конце,
+    потому что функция может выполняться в отдельном потоке.
+    """
+    word = None
+    doc = None
+
+    try:
+        log_func(f"📝 Открываю файл для записи: {os.path.basename(doc_path)}")
+
+        # Инициализация COM в текущем потоке (обязательно!)
+        pythoncom.CoInitialize()
+
+        word = win32com.client.Dispatch("Word.Application")
+        word.Visible = True
+
+        # Проверяем, не открыт ли файл уже
+        opened_doc = None
+        try:
+            for open_doc in word.Documents:
+                if os.path.abspath(open_doc.FullName) == os.path.abspath(doc_path):
+                    log_func(f"⚠️ Файл уже открыт в Word — используем его")
+                    opened_doc = open_doc
+                    break
+        except:
+            pass
+
+        if opened_doc:
+            doc = opened_doc
+        else:
+            doc = word.Documents.Open(doc_path)
+
+        try:
+            word.Activate()
+        except:
+            pass
+
+        bring_word_to_front(word, filename_hint=os.path.basename(doc_path))
+
+        # Ищем таблицу с "Аппаратура" и строку "КМСС"
+        target_table = None
+        kmss_row = None
+
+        for table in doc.Tables:
+            header_found = False
+            for r in range(1, min(5, table.Rows.Count + 1)):
+                for c in range(1, min(4, table.Columns.Count + 1)):
+                    try:
+                        cell_text = table.Cell(r, c).Range.Text.strip()
+                    except:
+                        continue
+                    if "Аппаратура" in cell_text:
+                        header_found = True
+                        break
+                if header_found:
+                    break
+
+            if not header_found:
+                continue
+
+            for r in range(1, table.Rows.Count + 1):
+                for c in range(1, min(3, table.Columns.Count + 1)):
+                    try:
+                        cell_text = table.Cell(r, c).Range.Text.strip()
+                    except:
+                        continue
+                    cell_text = cell_text.replace('\r', '').replace('\x07', '').strip()
+                    if cell_text == "КМСС" or cell_text.startswith("КМСС"):
+                        target_table = table
+                        kmss_row = r
+                        break
+                if kmss_row:
+                    break
+
+            if target_table:
+                break
+
+        if not target_table:
+            log_func("❌ Не найдена таблица с КМСС")
+            return False
+
+        log_func(f"✅ Найдена таблица, строка КМСС = {kmss_row}")
+
+        cells_data = [
+            (2, values['period_total'], "Всего за период"),
+            (3, values['period_rf'], "По России за период"),
+            (4, values['all_total'], "Всего за всё время"),
+            (5, values['all_rf'], "По России за всё время"),
+        ]
+
+        for col_idx, value, label in cells_data:
+            try:
+                cell = target_table.Cell(kmss_row, col_idx)
+                cell.Range.Text = format_number(value)
+                log_func(f"   ✅ [{label}] = {format_number(value)}")
+            except Exception as e:
+                log_func(f"   ❌ Ошибка записи в ячейку {col_idx}: {e}")
+                return False
+
+        doc.Save()
+        log_func(f"💾 Файл сохранён (остаётся открытым)")
+        return True
+
+    except Exception as e:
+        log_func(f"❌ Ошибка записи в Word: {e}")
+        import traceback
+        log_func(traceback.format_exc())
+        try:
+            if doc and not doc.Saved:
+                doc.Close(SaveChanges=False)
+            if word:
+                word.Quit()
+        except:
+            pass
+        return False
+
+    finally:
+        # Освобождаем COM для текущего потока
+        try:
+            pythoncom.CoUninitialize()
+        except:
+            pass
+
+
+# ===== ОСНОВНАЯ ФУНКЦИЯ =====
+
+def run_with_args(args=None):
+    """Точка входа для GUI."""
+    reports_folder = REPORTS_FOLDER
+    target_folder = TARGET_FOLDER
+    force_date = None
+    test_mode = False
+    callback = print
+    confirm_func = None
+
+    if args:
+        reports_folder = args.get('reports_folder', reports_folder)
+        target_folder = args.get('target_folder', target_folder)
+        force_date = args.get('force_date', force_date)
+        test_mode = args.get('test_mode', test_mode)
+        callback = args.get('callback', callback)
+        confirm_func = args.get('confirm_func', confirm_func)
+
+    def log(msg):
+        print(msg)
+        if callback:
+            callback(msg)
+
+    try:
+        # === ОПРЕДЕЛЯЕМ ДАТУ ===
+        if force_date:
+            today = datetime.strptime(force_date, "%Y-%m-%d")
+            log(f"🧪 ЭМУЛЯЦИЯ ДАТЫ: {today.strftime('%d.%m.%Y, %A')}")
+        else:
+            today = datetime.now()
+            log(f"📅 Дата запуска: {today.strftime('%d.%m.%Y, %A')}")
+
+        if test_mode:
+            log("🧪 ТЕСТОВЫЙ РЕЖИМ: файл-заготовка НЕ будет изменён")
+
+        # === ОПРЕДЕЛЯЕМ ПЕРИОД ===
+        start_date, end_date, prev_date, friday = get_report_period(today)
+
+        log(f"📅 Ближайшая пятница: {friday.strftime('%d.%m.%Y')}")
+        log(f"📅 Период отчёта: {start_date.strftime('%d.%m.%Y')} – {end_date.strftime('%d.%m.%Y')}")
+        log(f"📅 Предыдущий контрольный день: {prev_date.strftime('%d.%m.%Y')}")
+
+        # === ЗАГРУЖАЕМ ИСТОРИЮ ===
+        history = load_history()
+        missed = show_history_and_check_gaps(history, log)
+
+        # Предупреждение о пропусках
+        if missed > 0:
+            warn_msg = (
+                f"⚠️ В истории отчётов обнаружены пропуски!\n\n"
+                f"Пропущено недель: {missed}\n\n"
+                f"Проверьте, все ли недели заполнены.\n\n"
+                f"Продолжить создание текущего отчёта?"
+            )
+            if confirm_func:
+                answer = confirm_func(warn_msg)
+            else:
+                answer = ask_yes_no_dialog(warn_msg)
+
+            if not answer:
+                log("❌ Операция отменена пользователем (обнаружены пропуски)")
+                return False
+
+        # Проверка на дубликат
+        existing = find_report_in_history(history, start_date, end_date)
+
+        if existing:
+            log("")
+            log(f"⚠️ Отчёт за период {start_date.strftime('%d.%m.%Y')} – "
+                f"{end_date.strftime('%d.%m.%Y')} уже был создан!")
+            log(f"   Создан: {existing['created']}")
+            log(f"   Файл: {existing['target_file']}")
+
+            question = (
+                f"Отчёт за этот период уже был создан:\n\n"
+                f"Период: {start_date.strftime('%d.%m.%Y')} – "
+                f"{end_date.strftime('%d.%m.%Y')}\n"
+                f"Создан: {existing['created']}\n"
+                f"Файл: {existing['target_file']}\n\n"
+                f"Создать повторно?"
+            )
+
+            if confirm_func:
+                answer = confirm_func(question)
+            else:
+                log("💬 Показываю диалог через tkinter...")
+                answer = ask_yes_no_dialog(question)
+
+            if not answer:
+                log("❌ Операция отменена пользователем")
+                return False
+            log("▶️ Продолжаем создание повторно...")
+
+        # === ИЩЕМ ДОНЕСЕНИЯ ===
+        log("")
+        log("=" * 50)
+        log("ПОИСК ДОНЕСЕНИЙ")
+        log("=" * 50)
+
+        end_report = find_daily_report(reports_folder, end_date, log)
+        prev_report = find_daily_report(reports_folder, prev_date, log)
+
+        if not end_report:
+            log(f"❌ Не найдено донесение за {end_date.strftime('%d.%m.%Y')}")
+            return False
+
+        if not prev_report:
+            log(f"❌ Не найдено донесение за {prev_date.strftime('%d.%m.%Y')}")
+            return False
+
+        # === ИЗВЛЕКАЕМ ДАННЫЕ ===
+        log("")
+        log("=" * 50)
+        log("ИЗВЛЕЧЕНИЕ ДАННЫХ")
+        log("=" * 50)
+
+        log(f"\n📄 Донесение за {end_date.strftime('%d.%m.%Y')}:")
+        end_total_thousands = extract_total_area(end_report, log)
+
+        log(f"\n📄 Донесение за {prev_date.strftime('%d.%m.%Y')}:")
+        prev_total_thousands = extract_total_area(prev_report, log)
+
+        if end_total_thousands is None or prev_total_thousands is None:
+            log("❌ Не удалось извлечь данные из донесений")
+            return False
+
+        end_total = end_total_thousands * 1000
+        prev_total = prev_total_thousands * 1000
+
+        # === СЧИТАЕМ ===
+        log("")
+        log("=" * 50)
+        log("РАСЧЁТ")
+        log("=" * 50)
+
+        period_total = end_total - prev_total
+        period_rf = period_total * 0.7
+        all_total = end_total
+        all_rf = end_total * 0.7
+
+        log(f"   end_total (за {end_date.strftime('%d.%m')}): {format_number(end_total)}")
+        log(f"   prev_total (за {prev_date.strftime('%d.%m')}): {format_number(prev_total)}")
+        log("")
+        log(f"   Всего за период:      {format_number(period_total)}")
+        log(f"   По России за период:  {format_number(period_rf)}")
+        log(f"   Всего за всё время:   {format_number(all_total)}")
+        log(f"   По России за всё:     {format_number(all_rf)}")
+
+        # === ИЩЕМ ЗАГОТОВКУ ===
+        log("")
+        log("=" * 50)
+        log("ПОИСК ЗАГОТОВКИ")
+        log("=" * 50)
+
+        target_file = find_target_doc(target_folder, start_date, end_date, log)
+
+        if not target_file:
+            log("❌ Файл-заготовка не найден")
+            return False
+
+        # === ЗАПИСЬ ===
+        values = {
+            'period_total': period_total,
+            'period_rf': period_rf,
+            'all_total': all_total,
+            'all_rf': all_rf,
+        }
+
+        log("")
+        log("=" * 50)
+        log("ЗАПИСЬ В ФАЙЛ")
+        log("=" * 50)
+
+        if test_mode:
+            log("🧪 ТЕСТ: запись пропущена")
+            log(f"   Что было бы записано в {os.path.basename(target_file)}:")
+            for key, label in [
+                ('period_total', 'Всего за период'),
+                ('period_rf', 'По России за период'),
+                ('all_total', 'Всего за всё время'),
+                ('all_rf', 'По России за всё время'),
+            ]:
+                log(f"   [{label}]: {format_number(values[key])}")
+        else:
+            success = write_to_doc(target_file, values, log)
+            if not success:
+                log("❌ Не удалось записать данные")
+                return False
+
+            add_to_history(history, start_date, end_date, target_file)
+            log(f"📋 Отчёт добавлен в историю")
+
+            # Напоминание про объём
+            try:
+                import tkinter as tk
+                from tkinter import messagebox
+                root = tk.Tk()
+                root.withdraw()
+                root.attributes('-topmost', True)
+                messagebox.showinfo(
+                    "⚠️ Напоминание",
+                    "Внесите объём (Гб) отснятой информации за неделю.\n\n"
+                    "Смотреть на сервере archive E:\\KMSS\\KMSS_in "
+                    "в папках KMSS100-1 и KMSS100-2."
+                )
+                root.destroy()
+            except Exception as e:
+                log(f"⚠️ Не удалось показать напоминание: {e}")
+
+        log("")
+        log("🎯 Скрипт успешно завершён!")
+        return True
+
+    except Exception as e:
+        log(f"❌ Критическая ошибка: {e}")
+        import traceback
+        log(traceback.format_exc())
+        return False
+
+
+if __name__ == "__main__":
+    test_args = {
+        'reports_folder': r"M:\Kuznetsov\Otchet_test\Archive",
+        'target_folder': r"M:\КМСС\Митюрин_данные по Метеору №2-4",
+        'force_date': "2026-09-11",
+        'test_mode': False,
+    }
+    run_with_args(test_args)
